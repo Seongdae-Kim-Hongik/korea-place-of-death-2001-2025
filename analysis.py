@@ -151,8 +151,114 @@ def models(x):
     pd.Series(counts).to_csv(OUT / "counts.csv")
 
 
+def ri_logit(df, event, nodes=21):
+    """Logistic model with a normally distributed random intercept for province
+    (maximum likelihood, adaptive Gauss-Hermite quadrature)."""
+    from scipy.optimize import minimize
+    from scipy.special import expit, logsumexp
+    cov = [v for v in REF if v != "prov"]
+    g = df.groupby(["prov"] + cov, observed=True)[event].agg(["size", "sum"]).reset_index()
+    X = [np.ones(len(g))]
+    for v in cov:
+        for lv in sorted(g[v].unique()):
+            if lv != REF[v]:
+                X.append((g[v] == lv).to_numpy(float))
+    X = np.column_stack(X)
+    n, y = g["size"].to_numpy(float), g["sum"].to_numpy(float)
+    idx = [np.flatnonzero(g.prov.to_numpy() == p) for p in sorted(g.prov.unique())]
+    z, w = np.polynomial.hermite.hermgauss(nodes)
+    mode = np.zeros(len(idx))
+
+    def nll(theta):
+        beta, s2 = theta[:-1], np.exp(2 * theta[-1])
+        eta = X @ beta
+        value, grad = 0.0, np.zeros(len(theta))
+        for j, i in enumerate(idx):
+            e, ni, yi, u = eta[i], n[i], y[i], mode[j]
+            for _ in range(100):
+                p = expit(e + u)
+                h = np.sum(ni * p * (1 - p)) + 1 / s2
+                step = (np.sum(yi - ni * p) - u / s2) / h
+                u += np.clip(step, -1, 1)
+                if abs(step) < 1e-10:
+                    break
+            mode[j] = u
+            sd = 1 / np.sqrt(h)
+            us = u + np.sqrt(2) * sd * z
+            lp = e[None, :] + us[:, None]
+            ll = lp @ yi - np.logaddexp(0, lp) @ ni - us ** 2 / (2 * s2) - 0.5 * np.log(2 * np.pi * s2)
+            terms = ll + z ** 2 + np.log(w)
+            total = logsumexp(terms)
+            value -= total + np.log(np.sqrt(2) * sd)
+            post = np.exp(terms - total)
+            resid = yi[None, :] - ni[None, :] * expit(lp)
+            grad[:-1] -= X[i].T @ (post @ resid)
+            grad[-1] -= np.sum(post * (us ** 2 / s2 - 1))
+        return value, grad
+
+    start = sm.GLM(np.column_stack([y, n - y]), X, family=sm.families.Binomial()).fit().params
+    theta0 = np.r_[start, np.log(0.5)]
+    scale = 1.0 / n.sum()
+    r = minimize(lambda t: tuple(v * scale for v in nll(t)), theta0, jac=True, method="BFGS",
+                 options={"gtol": 1e-8, "maxiter": 2000})
+    tau2 = float(np.exp(2 * r.x[-1]))
+    return {"tau2": tau2, "icc": tau2 / (tau2 + np.pi ** 2 / 3),
+            "mor": float(np.exp(np.sqrt(2 * tau2) * 0.6744897501960817)),
+            "max_grad": float(np.abs(r.jac).max()), "n": int(n.sum()), "provinces": len(idx)}
+
+
+def cohort(x, drop_unknown=True):
+    a = x[(x.yr >= 2004) & (x.age >= 18) & (x.cause != "External") & x["pod"].isin([1, 2, 3])].copy()
+    if drop_unknown:
+        a = a[(a.marital != "Unknown") & (a.edu != "Unknown") & a.prov.notna()]
+    a["prov"] = a.prov.fillna("Unknown")
+    a["age"] = pd.cut(a.age, [18, 65, 75, 85, 121], right=False, labels=["18–64", "65–74", "75–84", "≥85"]).astype(str)
+    a["period"] = pd.cut(a.yr, [2003, 2008, 2017, 2019, 2022, 2025],
+                         labels=["2004–2008", "2009–2017", "2018–2019", "2020–2022", "2023–2025"]).astype(str)
+    return a
+
+
+def variation(x):
+    a = cohort(x)
+    rows = []
+    for era, d in [("2018–2025", a[a.yr >= 2018]), ("2004–2025", a)]:
+        for site, code, col in [("home", 1, "home"), ("facility", 3, "nurs")]:
+            rows.append({"era": era, "site": site, **ri_logit(d[d["pod"].isin([2, code])], col)})
+            print(rows[-1], flush=True)
+    pd.DataFrame(rows).to_csv(OUT / "province_variation.csv", index=False)
+
+
+def missing_data(x, m):
+    """Unknown covariates kept as their own category, and unknown place of death
+    removed from (or reassigned within) the denominators."""
+    a = cohort(x, drop_unknown=False)
+    out = []
+    for era, d in [("2004–2025", a), ("2018–2025", a[a.yr >= 2018])]:
+        for site, code, col in [("home", 1, "home"), ("facility", 3, "nurs")]:
+            r = logit(d[d["pod"].isin([2, code])], col)
+            r.insert(0, "site", site); r.insert(0, "era", era); out.append(r)
+    pd.concat(out).to_csv(OUT / "logit_unknown_category.csv", index=False)
+    k = x[x["pod"] != 99]
+    g = k.groupby("yr")
+    pd.DataFrame({"known": g.size(), "hospital": g.hosp.mean() * 100, "home": g.home.mean() * 100,
+                  "facility": g.nurs.mean() * 100}).to_csv(OUT / "annual_known_place.csv")
+    mk = k.groupby(["ym", "mo"]).agg(hosp=("hosp", "mean"), home=("home", "mean"), nurs=("nurs", "mean")).reset_index()
+    for key, name in [("cancer", "Neoplasms"), ("dem", "Dementia or neurological"), ("circ", "Circulatory")]:
+        g = k[k.cause == name].groupby("ym")[["hosp", "home", "nurs"]].mean().add_prefix(key + "_")
+        mk = mk.merge(g, on="ym", how="left")
+    mk[mk.columns.difference(["ym", "mo"])] *= 100
+    rows = []
+    for y, start in [("hosp", 200101), ("home", 200101), ("nurs", 200401), ("cancer_hosp", 200101),
+                     ("cancer_home", 200101), ("dem_nurs", 200401), ("circ_home", 200101)]:
+        rows += its(mk, y, start)
+    pd.DataFrame(rows).to_csv(OUT / "its_known_place.csv", index=False)
+
+
 if __name__ == "__main__":
     x = load()
     annual(x)
-    run_its(monthly(x))
+    m = monthly(x)
+    run_its(m)
     models(x)
+    variation(x)
+    missing_data(x, m)

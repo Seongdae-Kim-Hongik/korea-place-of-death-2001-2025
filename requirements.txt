@@ -3,3 +3,4 @@ pandas
 pyarrow
 statsmodels
 matplotlib
+scipy
